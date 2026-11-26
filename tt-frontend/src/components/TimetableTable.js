@@ -143,7 +143,7 @@ function TimetableTable({
                     }
                   >
                     <div className="slot-subject">
-                      {cell.subject}
+                      {String(cell.subject).replace(/^Parallel Labs \d+ \((.*)\)$/, "$1")}
                     </div>
 
                     {isFacultyView ? (
@@ -168,14 +168,9 @@ function TimetableTable({
                       </>
                     ) : cell.batches?.length ? (
                       <div className="slot-faculty">
-                        {cell.batches.map((batch) => (
-                          <div key={batch.batch}>
-                            <strong>Batch {batch.batch}:</strong>{" "}
-                            {batch.subject && batch.subject !== cell.subject
-                              ? `${batch.subject} (${batch.faculty || "Faculty TBA"})`
-                              : batch.faculty || "Faculty TBA"}
-                          </div>
-                        ))}
+                        {cell.batches
+                          .map((batch) => `${batch.batch}: ${batch.faculty || "TBA"}`)
+                          .join(" · ")}
                       </div>
                     ) : (
                       <div className="slot-faculty">
