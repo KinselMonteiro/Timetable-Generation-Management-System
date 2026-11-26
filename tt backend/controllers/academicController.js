@@ -1,8 +1,10 @@
 ﻿const db = require("../config/db");
 const XLSX = require("xlsx");
-const { generateEmptySlots, generateFirstYearSlots, generateTimetable, normalizeFacultyName, facultyNamesMatch, splitLabHours } = require("../services/slotEngine");
-const { getCurrentAcademicYear, shiftAcademicYear, normalizeAcademicYear } = require("../services/academicYear");
+const { generateEmptySlots, generateFirstYearSlots, generateTimetable, normalizeFacultyName, facultyNamesMatch, splitLabHours, timeRangesOverlap } = require("../services/slotEngine");
+const { getCurrentAcademicYear, shiftAcademicYear, normalizeAcademicYear, normalizeSemesterType } = require("../services/academicYear");
 const { prepareSubjectsForTimetable } = require("../services/parallelSubjects");
+const { parseBatches, serializeBatches } = require("../services/slotBatches");
+const { validateTimetable, findFacultyBottlenecks } = require("../services/timetableValidation");
 
 function query(sql, params = []) {
   return new Promise((resolve, reject) => {
@@ -155,6 +157,7 @@ function estimateLabBlockCount(subjects) {
       return count;
     }
 
+    if (subject.segmentBatches) return count + subject.segmentBatches.length;
     const segments = splitLabHours(Number(subject.hoursPerWeek) || 0);
     return count + (segments ? segments.length : 0);
   }, 0);
@@ -183,7 +186,9 @@ function isPlaceholderFaculty(name) {
     || value === "open elective faculty"
     || value === "honor faculty"
     || value === "honors faculty"
-    || value === "major/minor faculty";
+    || value === "major/minor faculty"
+    || value.startsWith("unassigned")
+    || value.startsWith("not assigned");
 }
 
 function buildClashScopeWhere(department, semester) {
@@ -251,7 +256,6 @@ async function findSwapFacultyConflicts(academicYear, department, year, semester
       WHERE academic_year = ?
         AND ${scope.where}
         AND day = ?
-        AND time = ?
         AND (${placeholders})
         AND NOT (department = ? AND year = ? AND semester = ?)
     `;
@@ -259,7 +263,6 @@ async function findSwapFacultyConflicts(academicYear, department, year, semester
       academicYear,
       ...scope.params,
       placement.day,
-      placement.time,
       ...facultyNames.map((faculty) => `%${faculty}%`),
       department,
       year,
@@ -267,7 +270,7 @@ async function findSwapFacultyConflicts(academicYear, department, year, semester
     ];
     const rows = await query(sql, params);
 
-    conflicts.push(...rows);
+    conflicts.push(...rows.filter((row) => timeRangesOverlap(row.time, placement.time)));
   }
 
   return conflicts;
@@ -360,6 +363,7 @@ const uploadSubjectsController = (req, res) => {
     const sheet = workbook.Sheets[workbook.SheetNames[0]];
     const rows = XLSX.utils.sheet_to_json(sheet);
     const uploadDepartment = normalizeDepartment(req.body.department);
+    const academicYear = normalizeAcademicYear(req.body.academicYear);
 
     if (!rows.length) {
       return res.status(400).json({ message: "Excel file empty" });
@@ -370,7 +374,7 @@ const uploadSubjectsController = (req, res) => {
       year: Number(req.body.year) || null,
       semester: Number(req.body.semester) || null
     });
-    const valuesWithDepartment = values.map((row) => [uploadDepartment, ...row.slice(1)]);
+    const valuesWithDepartment = values.map((row) => [uploadDepartment, academicYear, ...row.slice(1)]);
 
     if (!valuesWithDepartment.length) {
       if (hasRowsMissingHours(rows)) {
@@ -385,15 +389,17 @@ const uploadSubjectsController = (req, res) => {
     }
 
     const department = valuesWithDepartment[0][0];
-    const year = valuesWithDepartment[0][1];
-    const semester = valuesWithDepartment[0][2];
+    const year = valuesWithDepartment[0][2];
+    const semester = valuesWithDepartment[0][3];
     const sql = `
       INSERT INTO subjects
-      (department, year, semester, name, hours_per_week, type, faculty)
+      (department, academic_year, year, semester, name, hours_per_week, type, faculty)
       VALUES ?
     `;
 
-    db.query("DELETE FROM subjects WHERE department = ? AND year = ? AND semester = ?", [department, year, semester], (deleteError) => {
+    const deleteSql = "DELETE FROM subjects WHERE academic_year = ? AND department = ? AND year = ? AND semester = ?";
+
+    db.query(deleteSql, [academicYear, department, year, semester], (deleteError) => {
       if (deleteError) {
         console.error("DELETE ERROR:", deleteError);
         return res.status(500).json({ message: "Failed to replace old subjects" });
@@ -407,7 +413,8 @@ const uploadSubjectsController = (req, res) => {
 
         res.json({
           success: true,
-          uploaded: result.affectedRows
+          uploaded: result.affectedRows,
+          academicYear
         });
       });
     });
@@ -420,6 +427,7 @@ const uploadSubjectsController = (req, res) => {
 const getSubjectsController = (req, res) => {
   const { year, semester } = req.query;
   const department = normalizeDepartment(req.query.department);
+  const academicYear = normalizeAcademicYear(req.query.academicYear);
 
   if (!year || !semester) {
     return res.status(400).json({ message: "year & semester required" });
@@ -428,80 +436,206 @@ const getSubjectsController = (req, res) => {
   const sql = `
     SELECT name, hours_per_week AS hoursPerWeek, type, faculty
     FROM subjects
-    WHERE department = ? AND year = ? AND semester = ?
+    WHERE academic_year = ? AND department = ? AND year = ? AND semester = ?
   `;
 
-  db.query(sql, [department, year, semester], (err, rows) => {
+  db.query(sql, [academicYear, department, year, semester], (err, rows) => {
     if (err) {
       console.error(err);
       return res.status(500).json({ message: "Fetch failed" });
     }
 
-    res.json({ success: true, subjects: rows });
+    res.json({ success: true, academicYear, subjects: rows });
   });
+};
+
+// Lists the load sheets uploaded for one academic year (one per department/year/semester) for the admin dashboard.
+const getLoadSheetsController = async (req, res) => {
+  try {
+    const academicYear = normalizeAcademicYear(req.query.academicYear);
+    const rows = await query(`
+      SELECT academic_year AS academicYear, department, year, semester, COUNT(*) AS subjectCount
+      FROM subjects
+      WHERE academic_year = ?
+      GROUP BY academic_year, department, year, semester
+      ORDER BY department, year, semester
+    `, [academicYear]);
+
+    res.json({ success: true, loadSheets: rows });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: "Could not load load sheets" });
+  }
+};
+
+// Removes the uploaded load sheet for one class; saved timetables are left untouched.
+const deleteSubjectsController = async (req, res) => {
+  try {
+    const { year, semester } = req.query;
+    const department = normalizeDepartment(req.query.department);
+    const academicYear = normalizeAcademicYear(req.query.academicYear);
+
+    if (!year || !semester) {
+      return res.status(400).json({ message: "year & semester required" });
+    }
+
+    const result = await query(
+      "DELETE FROM subjects WHERE academic_year = ? AND department = ? AND year = ? AND semester = ?",
+      [academicYear, department, year, semester]
+    );
+
+    res.json({ success: true, deleted: result.affectedRows });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: "Delete failed" });
+  }
 };
 
 async function buildTimetableForSelection(academicYear, department, year, semester) {
   const subjectSql = `
     SELECT name, hours_per_week AS hoursPerWeek, type, faculty, is_major_minor, closes_day
     FROM subjects
-    WHERE department = ? AND year = ? AND semester = ?
+    WHERE academic_year = ? AND department = ? AND year = ? AND semester = ?
   `;
-  const uploadedSubjects = await query(subjectSql, [department, year, semester]);
+  const uploadedSubjects = await query(subjectSql, [academicYear, department, year, semester]);
 
   if (!uploadedSubjects.length) {
-    const error = new Error("No subjects found");
+    const error = new Error(`No load sheet uploaded for ${academicYear}. Upload this semester's load sheet first.`);
     error.statusCode = 400;
     throw error;
   }
 
-  const subjects = prepareSubjectsForTimetable(uploadedSubjects, department, semester);
-  const lockedFacultyBookings = await getLockedFacultyBookings(academicYear, department, year, semester);
-  const totalWeeklyHours = subjects.reduce((sum, subject) => {
-    return sum + (Number(subject.hoursPerWeek) || 0);
-  }, 0);
-  const labBlockCount = estimateLabBlockCount(subjects);
-  const usesSingleLunchBreak = Number(year) === 1 && !department.startsWith("ME_");
-  const includeSaturday = totalWeeklyHours > 35 || subjects.some((subject) => subject.saturdayOnly);
-  // Labs never run on Saturday, so distribute them across the five weekdays.
-  const maxLabsPerDay = Math.max(1, Math.ceil(labBlockCount / 5));
-  const slotGrid = usesSingleLunchBreak
-    ? generateFirstYearSlots({ includeSaturday })
-    : generateEmptySlots({ includeSaturday });
-  const classCapacity = slotGrid.filter((slot) => slot.type === "CLASS").length;
-
-  if (totalWeeklyHours > classCapacity) {
+  // Labs must be continuous 2 or 3 hour blocks; a lab whose hours cannot be split that way is reported.
+  const unsplittableLabs = uploadedSubjects.filter((subject) => {
+    return isLabLikeType(subject.type) && Number(subject.hoursPerWeek) > 0 && !splitLabHours(Number(subject.hoursPerWeek));
+  });
+  if (unsplittableLabs.length) {
     const error = new Error(
-      `The uploaded load totals ${totalWeeklyHours} hours, but one class has only ${classCapacity} teaching slots${includeSaturday ? " including Saturday" : " Monday to Friday"}. Check whether some lab hours are for parallel batches or whether rows were duplicated; no subject hours were removed.`
+      `These labs cannot be split into continuous 2 or 3 hour blocks: ${unsplittableLabs.map((subject) => `${subject.name} (${subject.hoursPerWeek} h)`).join(", ")}. Correct the practical hours in the load sheet; no hours were changed.`
     );
     error.statusCode = 400;
     throw error;
   }
 
-  const timetable = generateTimetable(
-    subjects,
-    slotGrid,
-    {
-      lockedFacultyBookings,
-      department,
-      year: Number(year),
-      semester: Number(semester),
-      labsInLaterHalfOnly: usesSingleLunchBreak,
-      singleBreakSchedule: usesSingleLunchBreak,
-      singleLabSessionPerWeek: !usesSingleLunchBreak,
-      allowClassesAfterLab: totalWeeklyHours > 35,
-      includeSaturday,
-      maxLabsPerDay
-    }
-  );
+  const usesSingleLunchBreak = Number(year) === 1 && !department.startsWith("ME_");
+  const sumHours = (list) => list.reduce((sum, subject) => sum + (Number(subject.hoursPerWeek) || 0), 0);
+  // Monday to Saturday are all working days.
+  const slotGrid = usesSingleLunchBreak
+    ? generateFirstYearSlots({ includeSaturday: true })
+    : generateEmptySlots({ includeSaturday: true });
+  const classCapacity = slotGrid.filter((slot) => slot.type === "CLASS").length;
 
-  if (!timetable) {
-    const error = new Error("Could not generate a timetable with the current constraints");
+  const warnings = [];
+  uploadedSubjects
+    .filter((subject) => !splitFacultyNames(subject.faculty).length)
+    .forEach((subject) => warnings.push(`${subject.name} has no faculty assigned in the load sheet.`));
+
+  const lockedFacultyBookings = await getLockedFacultyBookings(academicYear, department, year, semester);
+  const prepare = (options) => {
+    const prepareWarnings = [];
+    const subjects = prepareSubjectsForTimetable(uploadedSubjects, department, semester, { ...options, warnings: prepareWarnings });
+    return subjects && { subjects, warnings: prepareWarnings };
+  };
+  // Detect per sheet: when the listed hours overload the week, lab hours divisible by three are
+  // totals across batches and rotate; every other lab runs in one parallel block per session.
+  const rotatesLabs = sumHours(uploadedSubjects) > classCapacity;
+  const subjectVariants = [];
+  for (let variant = 0; rotatesLabs; variant += 1) {
+    const rotated = prepare({ rotateLabs: true, rotationVariant: variant });
+    if (!rotated) break;
+    subjectVariants.push(rotated);
+  }
+  for (let variant = 0; ; variant += 1) {
+    const parallel = prepare({ parallelVariant: variant });
+    if (!parallel) break;
+    subjectVariants.push(parallel);
+  }
+
+  const buildAttempt = ({ subjects, warnings: prepareWarnings }) => {
+    const totalWeeklyHours = sumHours(subjects);
+    const labBlockCount = estimateLabBlockCount(subjects);
+
+    return {
+      subjects,
+      warnings: prepareWarnings,
+      totalWeeklyHours,
+      options: {
+        lockedFacultyBookings,
+        department,
+        year: Number(year),
+        semester: Number(semester),
+        labsInLaterHalfOnly: usesSingleLunchBreak,
+        singleBreakSchedule: usesSingleLunchBreak,
+        singleLabSessionPerWeek: !usesSingleLunchBreak,
+        allowClassesAfterLab: totalWeeklyHours > 35 || rotatesLabs,
+        includeSaturday: true,
+        // Labs never run on Saturday, so distribute them across the five weekdays.
+        maxLabsPerDay: Math.max(1, Math.ceil(labBlockCount / 5))
+      }
+    };
+  };
+  const attempts = subjectVariants.map(buildAttempt);
+  const fitting = attempts.filter((attempt) => attempt.totalWeeklyHours <= classCapacity);
+
+  if (!fitting.length) {
+    const smallest = Math.min(...attempts.map((attempt) => attempt.totalWeeklyHours));
+    const error = new Error(
+      `The uploaded load needs at least ${smallest} class hours per week (parallel batch labs counted once), but Monday to Saturday has only ${classCapacity} teaching periods after breaks. Sheet total: ${sumHours(uploadedSubjects)} hours. Check whether rows were duplicated or lab hours are listed per batch; no subject hours were removed.`
+    );
     error.statusCode = 400;
     throw error;
   }
 
-  return timetable;
+  // Labs prefer the afternoons; morning labs are a fallback when the afternoons cannot hold them.
+  const passes = [{}, { allowMorningLabs: true }];
+  const searchEndsAt = Date.now() + 30000;
+  let timetable = null;
+  let chosen = null;
+
+  for (const attempt of fitting) {
+    for (const pass of passes) {
+      const timeoutMs = Math.min(4000, searchEndsAt - Date.now());
+      if (timeoutMs <= 0) break;
+      timetable = generateTimetable(attempt.subjects, slotGrid, { ...attempt.options, ...pass, timeoutMs });
+      if (timetable) break;
+    }
+    if (timetable) {
+      chosen = attempt;
+      break;
+    }
+  }
+
+  if (!timetable) {
+    const bottlenecks = findFacultyBottlenecks(fitting[0].subjects, slotGrid, lockedFacultyBookings);
+    const error = new Error(
+      `Could not generate a timetable that meets every constraint (${fitting[0].totalWeeklyHours} of ${classCapacity} periods needed; labs only on weekdays in continuous blocks; no faculty double-booking).${bottlenecks.length ? ` Faculty availability problems: ${bottlenecks.join(" ")}` : " Try freeing lab teachers in other saved timetables."}`
+    );
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const validation = validateTimetable(timetable, {
+    singleLunchBreak: usesSingleLunchBreak,
+    subjects: chosen.subjects,
+    lockedFacultyBookings
+  });
+  if (!validation.valid) {
+    const error = new Error(`Generated timetable failed validation: ${validation.errors.join(" ")}`);
+    error.statusCode = 400;
+    throw error;
+  }
+
+  return {
+    timetable,
+    report: {
+      teachingPeriods: classCapacity,
+      scheduledHours: chosen.totalWeeklyHours,
+      sheetHours: sumHours(uploadedSubjects),
+      freePeriods: classCapacity - chosen.totalWeeklyHours,
+      labMode: chosen.subjects.some((subject) => subject.segmentBatches) ? "rotating batches" : "parallel batches",
+      warnings: [...new Set([...warnings, ...chosen.warnings])]
+    }
+  };
 }
 
 const previewTimetableController = async (req, res) => {
@@ -514,13 +648,14 @@ const previewTimetableController = async (req, res) => {
       return res.status(400).json({ message: "year & semester required" });
     }
 
-    const timetable = await buildTimetableForSelection(academicYear, department, year, semester);
+    const { timetable, report } = await buildTimetableForSelection(academicYear, department, year, semester);
     const savedSlots = timetable.filter((slot) => slot.subject && slot.subject !== "BREAK" && slot.subject !== "LUNCH");
 
     res.json({
       success: true,
       inserted: savedSlots.length,
-      slots: timetable
+      slots: timetable,
+      report
     });
   } catch (err) {
     console.error(err);
@@ -541,10 +676,22 @@ const saveTimetableController = async (req, res) => {
 
     const timetable = previewSlots && previewSlots.length
       ? previewSlots
-      : await buildTimetableForSelection(academicYear, department, year, semester);
+      : (await buildTimetableForSelection(academicYear, department, year, semester)).timetable;
+
+    // A preview may be stale (other classes saved since), so re-check it before replacing the saved timetable.
+    const validation = validateTimetable(timetable, {
+      singleLunchBreak: Number(year) === 1 && !department.startsWith("ME_"),
+      lockedFacultyBookings: await getLockedFacultyBookings(academicYear, department, year, semester)
+    });
+    if (!validation.valid) {
+      return res.status(400).json({ message: `Timetable not saved: ${validation.errors.join(" ")}`, errors: validation.errors });
+    }
     const rowsToInsert = timetable
       .filter((slot) => slot.subject && slot.subject !== "BREAK" && slot.subject !== "LUNCH")
-      .map((slot) => [academicYear, department, year, semester, slot.day, slot.time, slot.subject, slot.faculty || null]);
+      .map((slot) => [
+        academicYear, department, year, semester, slot.day, slot.time, slot.subject, slot.faculty || null,
+        serializeBatches(slot.batches)
+      ]);
 
     if (!rowsToInsert.length) {
       return res.status(400).json({ message: "No timetable slots to save" });
@@ -555,7 +702,7 @@ const saveTimetableController = async (req, res) => {
       [academicYear, department, year, semester]
     );
     const result = await query(
-      `INSERT INTO timetable_slots (academic_year, department, year, semester, day, time, subject, faculty) VALUES ?`,
+      `INSERT INTO timetable_slots (academic_year, department, year, semester, day, time, subject, faculty, batches) VALUES ?`,
       [rowsToInsert]
     );
 
@@ -573,7 +720,7 @@ const getTimetableController = (req, res) => {
   const department = normalizeDepartment(req.query.department);
   const academicYear = normalizeAcademicYear(req.query.academicYear);
   const sql = `
-    SELECT day, time, subject, faculty
+    SELECT day, time, subject, faculty, batches
     FROM timetable_slots
     WHERE academic_year = ? AND department = ? AND year = ? AND semester = ?
     ORDER BY FIELD(day,'MON','TUE','WED','THU','FRI','SAT'), time
@@ -585,7 +732,11 @@ const getTimetableController = (req, res) => {
       return res.status(500).json({ message: "Fetch failed" });
     }
 
-    res.json({ success: true, academicYear, slots: rows });
+    res.json({
+      success: true,
+      academicYear,
+      slots: rows.map((row) => ({ ...row, batches: parseBatches(row.batches) }))
+    });
   });
 };
 
@@ -614,6 +765,28 @@ const getSavedTimetablesController = async (req, res) => {
   }
 };
 
+// Removes one saved timetable (academic year + class); the uploaded load sheet is left untouched.
+const deleteSavedTimetableController = async (req, res) => {
+  try {
+    const { year, semester } = req.query;
+    const department = normalizeDepartment(req.query.department);
+
+    if (!req.query.academicYear || !year || !semester) {
+      return res.status(400).json({ message: "academicYear, year & semester required" });
+    }
+
+    const result = await query(
+      "DELETE FROM timetable_slots WHERE academic_year = ? AND department = ? AND year = ? AND semester = ?",
+      [normalizeAcademicYear(req.query.academicYear), department, year, semester]
+    );
+
+    res.json({ success: true, deleted: result.affectedRows });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: "Delete failed" });
+  }
+};
+
 const getAcademicYearsController = async (_req, res) => {
   try {
     const current = getCurrentAcademicYear();
@@ -632,33 +805,49 @@ const getAcademicYearsController = async (_req, res) => {
   }
 };
 
+// Shows a teacher only the batch they take, e.g. "Operating Systems Lab (Batch B)".
+function describeTeacherSubject(row, teachesFaculty) {
+  const batches = parseBatches(row.batches);
+  if (!batches) return row.subject;
+
+  const ownBatches = batches.filter((batch) => teachesFaculty(batch.faculty));
+  if (!ownBatches.length) return row.subject;
+
+  const subjects = [...new Set(ownBatches.map((batch) => batch.subject || row.subject))].join(" / ");
+  const labels = ownBatches.map((batch) => batch.batch).join(", ");
+  return `${subjects} (Batch ${labels})`;
+}
+
 const getTeacherTimetableController = async (req, res) => {
   try {
     const facultyName = String(req.query.facultyName || "").trim();
     const academicYear = normalizeAcademicYear(req.query.academicYear);
+    const semesterType = normalizeSemesterType(req.query.semesterType);
 
     if (!facultyName) {
       return res.status(400).json({ message: "facultyName required" });
     }
 
     const rows = await query(
-      `SELECT department, year, semester, day, time, subject, faculty
+      `SELECT department, year, semester, day, time, subject, faculty, batches
        FROM timetable_slots
        WHERE academic_year = ?
+         AND MOD(semester, 2) = ?
          AND faculty IS NOT NULL
          AND subject IS NOT NULL
          AND subject <> ''
        ORDER BY FIELD(day,'MON','TUE','WED','THU','FRI','SAT'), time, department, year, semester`,
-      [academicYear]
+      [academicYear, semesterType === "odd" ? 1 : 0]
     );
 
-    const exactRows = rows.filter((row) => {
-      return splitFacultyNames(row.faculty).some((faculty) => {
-        return facultyNamesMatch(faculty, facultyName);
-      });
-    });
+    const teachesFaculty = (faculty) => {
+      return splitFacultyNames(faculty).some((name) => facultyNamesMatch(name, facultyName));
+    };
+    const exactRows = rows
+      .filter((row) => teachesFaculty(row.faculty))
+      .map((row) => ({ ...row, subject: describeTeacherSubject(row, teachesFaculty) }));
 
-    res.json({ success: true, academicYear, slots: exactRows });
+    res.json({ success: true, academicYear, semesterType, slots: exactRows });
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: "Could not load teacher timetable" });
@@ -759,10 +948,11 @@ const getFacultyAvailabilityController = async (req, res) => {
     const facultySqlParts = [
       "SELECT DISTINCT faculty",
       "FROM subjects",
-      "WHERE faculty IS NOT NULL",
+      "WHERE academic_year = ?",
+      "AND faculty IS NOT NULL",
       "AND faculty <> ''"
     ];
-    const facultyParams = [];
+    const facultyParams = [academicYear];
 
     if (department !== "SCIENCE_HUMANITIES" && numericSemester > 2) {
       if (["COMP", "COMP1", "COMP2"].includes(department)) {
@@ -779,11 +969,10 @@ const getFacultyAvailabilityController = async (req, res) => {
 
     const scope = buildClashScopeWhere(department, numericSemester || semester);
     const busySql = `
-      SELECT faculty
+      SELECT faculty, time
       FROM timetable_slots
       WHERE academic_year = ?
         AND day = ?
-        AND time = ?
         AND faculty IS NOT NULL
         AND faculty <> ''
         AND ${scope.where}
@@ -791,11 +980,11 @@ const getFacultyAvailabilityController = async (req, res) => {
 
     const [facultyRows, busyRows] = await Promise.all([
       query(facultySqlParts.join(" "), facultyParams),
-      query(busySql, [academicYear, day, time, ...scope.params])
+      query(busySql, [academicYear, day, ...scope.params])
     ]);
 
     const busyFaculty = new Set(
-      busyRows.flatMap((row) => splitFacultyNames(row.faculty).map(normalizeFacultyName))
+      busyRows.filter((row) => timeRangesOverlap(row.time, time)).flatMap((row) => splitFacultyNames(row.faculty).map(normalizeFacultyName))
     );
     const availableFaculty = [...new Set(facultyRows.flatMap((row) => splitFacultyNames(row.faculty)))]
       .filter((faculty) => !busyFaculty.has(normalizeFacultyName(faculty)))
@@ -945,6 +1134,7 @@ async function ensureAttendanceTables() {
     CREATE TABLE IF NOT EXISTS students (
       id INT AUTO_INCREMENT PRIMARY KEY,
       department VARCHAR(40) NOT NULL,
+      academic_year VARCHAR(9) NOT NULL,
       year INT NULL,
       semester INT NOT NULL,
       roll_number VARCHAR(50) NULL,
@@ -957,6 +1147,7 @@ async function ensureAttendanceTables() {
     CREATE TABLE IF NOT EXISTS attendance_records (
       id INT AUTO_INCREMENT PRIMARY KEY,
       department VARCHAR(40) NOT NULL,
+      academic_year VARCHAR(9) NOT NULL,
       year INT NULL,
       semester INT NOT NULL,
       attendance_date DATE NOT NULL,
@@ -1013,6 +1204,7 @@ const uploadStudentsController = async (req, res) => {
     }
 
     const department = normalizeDepartment(req.body.department);
+    const academicYear = normalizeAcademicYear(req.body.academicYear);
     const year = req.body.year ? Number(req.body.year) : inferYearFromSemester(req.body.semester);
     const semester = normalizeSemesterValue(req.body.semester);
 
@@ -1030,16 +1222,17 @@ const uploadStudentsController = async (req, res) => {
     }
 
     await query(
-      "DELETE FROM students WHERE department = ? AND year <=> ? AND semester = ?",
-      [department, year || null, semester]
+      "DELETE FROM students WHERE academic_year = ? AND department = ? AND year <=> ? AND semester = ?",
+      [academicYear, department, year || null, semester]
     );
 
     for (const student of students) {
       await query(
-        `INSERT INTO students (department, year, semester, roll_number, student_name)
-         VALUES (?, ?, ?, ?, ?)`,
+        `INSERT INTO students (department, academic_year, year, semester, roll_number, student_name)
+         VALUES (?, ?, ?, ?, ?, ?)`,
         [
           student.department,
+          academicYear,
           student.year || year || null,
           student.semester || semester,
           student.rollNumber,
@@ -1060,15 +1253,16 @@ const getStudentsController = async (req, res) => {
     await ensureAttendanceTables();
 
     const department = normalizeDepartment(req.query.department);
+    const academicYear = normalizeAcademicYear(req.query.academicYear);
     const year = req.query.year ? Number(req.query.year) : null;
     const semester = normalizeSemesterValue(req.query.semester);
 
     const rows = await query(
       `SELECT roll_number AS rollNumber, student_name AS studentName
        FROM students
-       WHERE department = ? AND year <=> ? AND semester = ?
+       WHERE academic_year = ? AND department = ? AND year <=> ? AND semester = ?
        ORDER BY roll_number, student_name`,
-      [department, year, semester]
+      [academicYear, department, year, semester]
     );
 
     res.json({ success: true, students: rows });
@@ -1083,6 +1277,7 @@ const getAttendanceController = async (req, res) => {
     await ensureAttendanceTables();
 
     const department = normalizeDepartment(req.query.department);
+    const academicYear = normalizeAcademicYear(req.query.academicYear);
     const year = req.query.year ? Number(req.query.year) : null;
     const semester = normalizeSemesterValue(req.query.semester);
     const attendanceDate = String(req.query.attendanceDate || req.query.date || "").trim();
@@ -1097,10 +1292,10 @@ const getAttendanceController = async (req, res) => {
     const rows = await query(
       `SELECT roll_number AS rollNumber, student_name AS studentName, status
        FROM attendance_records
-       WHERE department = ? AND year <=> ? AND semester = ?
+       WHERE academic_year = ? AND department = ? AND year <=> ? AND semester = ?
          AND attendance_date = ? AND day = ? AND time = ? AND subject = ?
        ORDER BY roll_number, student_name`,
-      [department, year, semester, attendanceDate, day, time, subject]
+      [academicYear, department, year, semester, attendanceDate, day, time, subject]
     );
 
     res.json({ success: true, records: rows });
@@ -1115,6 +1310,7 @@ const saveAttendanceController = async (req, res) => {
     await ensureAttendanceTables();
 
     const department = normalizeDepartment(req.body.department);
+    const academicYear = normalizeAcademicYear(req.body.academicYear);
     const year = req.body.year ? Number(req.body.year) : null;
     const semester = normalizeSemesterValue(req.body.semester);
     const attendanceDate = String(req.body.attendanceDate || req.body.date || "").trim();
@@ -1131,9 +1327,9 @@ const saveAttendanceController = async (req, res) => {
 
     await query(
       `DELETE FROM attendance_records
-       WHERE department = ? AND year <=> ? AND semester = ?
+       WHERE academic_year = ? AND department = ? AND year <=> ? AND semester = ?
          AND attendance_date = ? AND day = ? AND time = ? AND subject = ?`,
-      [department, year, semester, attendanceDate, day, time, subject]
+      [academicYear, department, year, semester, attendanceDate, day, time, subject]
     );
 
     for (const record of records) {
@@ -1142,10 +1338,11 @@ const saveAttendanceController = async (req, res) => {
 
       await query(
         `INSERT INTO attendance_records
-         (department, year, semester, attendance_date, day, time, subject, faculty, roll_number, student_name, status, marked_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (department, academic_year, year, semester, attendance_date, day, time, subject, faculty, roll_number, student_name, status, marked_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           department,
+          academicYear,
           year,
           semester,
           attendanceDate,
@@ -1173,6 +1370,7 @@ const getAttendanceSummaryController = async (req, res) => {
     await ensureAttendanceTables();
 
     const department = normalizeDepartment(req.query.department);
+    const academicYear = normalizeAcademicYear(req.query.academicYear);
     const year = req.query.year ? Number(req.query.year) : null;
     const semester = normalizeSemesterValue(req.query.semester);
 
@@ -1183,17 +1381,17 @@ const getAttendanceSummaryController = async (req, res) => {
     const totalRows = await query(
       `SELECT COUNT(DISTINCT CONCAT(attendance_date, '|', day, '|', time, '|', subject)) AS totalConducted
        FROM attendance_records
-       WHERE department = ? AND year <=> ? AND semester = ?`,
-      [department, year, semester]
+       WHERE academic_year = ? AND department = ? AND year <=> ? AND semester = ?`,
+      [academicYear, department, year, semester]
     );
     const totalConducted = Number(totalRows[0]?.totalConducted || 0);
 
     const studentRows = await query(
       `SELECT roll_number AS rollNumber, student_name AS studentName
        FROM students
-       WHERE department = ? AND year <=> ? AND semester = ?
+       WHERE academic_year = ? AND department = ? AND year <=> ? AND semester = ?
        ORDER BY roll_number, student_name`,
-      [department, year, semester]
+      [academicYear, department, year, semester]
     );
 
     const attendanceRows = await query(
@@ -1201,10 +1399,10 @@ const getAttendanceSummaryController = async (req, res) => {
               SUM(CASE WHEN status = 'PRESENT' THEN 1 ELSE 0 END) AS attended,
               COUNT(*) AS recorded
        FROM attendance_records
-       WHERE department = ? AND year <=> ? AND semester = ?
+       WHERE academic_year = ? AND department = ? AND year <=> ? AND semester = ?
        GROUP BY roll_number, student_name
        ORDER BY roll_number, student_name`,
-      [department, year, semester]
+      [academicYear, department, year, semester]
     );
 
     const attendanceByStudent = new Map(attendanceRows.map((row) => [
@@ -1257,11 +1455,14 @@ const getAttendanceSummaryController = async (req, res) => {
 module.exports = {
   uploadSubjectsController,
   getSubjectsController,
+  deleteSubjectsController,
+  getLoadSheetsController,
   previewTimetableController,
   saveTimetableController,
   generateTimetableController,
   getTimetableController,
   getSavedTimetablesController,
+  deleteSavedTimetableController,
   getAcademicYearsController,
   getTeacherTimetableController,
   swapSlotsController,

@@ -5,11 +5,14 @@ const upload = require("../middlewares/upload");
 const {
   uploadSubjectsController,
   getSubjectsController,
+  deleteSubjectsController,
+  getLoadSheetsController,
   previewTimetableController,
   saveTimetableController,
   generateTimetableController,
   getTimetableController,
   getSavedTimetablesController,
+  deleteSavedTimetableController,
   getAcademicYearsController,
   getTeacherTimetableController,
   swapSlotsController,
@@ -31,11 +34,14 @@ router.post(
 );
 
 router.get("/subjects", getSubjectsController);
+router.delete("/subjects", deleteSubjectsController);
+router.get("/load-sheets", getLoadSheetsController);
 router.post("/preview-timetable", previewTimetableController);
 router.post("/save-timetable", saveTimetableController);
 router.post("/generate-timetable", generateTimetableController);
 router.get("/timetable", getTimetableController);
 router.get("/saved-timetables", getSavedTimetablesController);
+router.delete("/saved-timetables", deleteSavedTimetableController);
 router.get("/academic-years", getAcademicYearsController);
 router.get("/teacher-timetable", getTeacherTimetableController);
 router.post("/swap-slots", swapSlotsController);

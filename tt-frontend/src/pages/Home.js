@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import API from "../services/api";
 import "../styles/home.css";
 
@@ -12,19 +12,67 @@ const DEPARTMENT_LABELS = {
 function Home({ user, setPage, academicYear }) {
   const [saved, setSaved] = useState([]);
   const [credentials, setCredentials] = useState([]);
+  const [loadSheets, setLoadSheets] = useState([]);
   const [message, setMessage] = useState("");
 
-  useEffect(() => {
+  const loadLoadSheets = useCallback(() => {
+    API.get("/load-sheets", { params: { academicYear } })
+      .then((res) => setLoadSheets(res.data.loadSheets || []))
+      .catch(() => setMessage("Could not load uploaded load sheets."));
+  }, [academicYear]);
+
+  const deleteLoadSheet = async (sheet) => {
+    const label = DEPARTMENT_LABELS[sheet.department] || sheet.department;
+    const confirmed = window.confirm(
+      `Delete the load sheet (${sheet.subjectCount} subjects) for ${label}, Year ${sheet.year}, Semester ${sheet.semester} (${sheet.academicYear})? Saved timetables are not affected.`
+    );
+    if (!confirmed) return;
+
+    try {
+      const res = await API.delete("/subjects", {
+        params: { academicYear: sheet.academicYear, department: sheet.department, year: sheet.year, semester: sheet.semester }
+      });
+      setMessage(`Deleted ${res.data.deleted} subjects for ${label}, Year ${sheet.year}, Semester ${sheet.semester}.`);
+      loadLoadSheets();
+    } catch (err) {
+      setMessage(err.response?.data?.message || "Delete failed");
+    }
+  };
+
+  const loadSaved = useCallback(() => {
     API.get("/saved-timetables", { params: { academicYear } })
       .then((res) => setSaved(res.data.timetables || []))
       .catch(() => setMessage("Could not load saved timetable summary."));
+  }, [academicYear]);
+
+  const deleteSavedTimetable = async (item) => {
+    const label = DEPARTMENT_LABELS[item.department] || item.department;
+    const confirmed = window.confirm(
+      `Delete the saved timetable for ${label}, Year ${item.year}, Semester ${item.semester} (${item.academicYear})? The load sheet is not affected.`
+    );
+    if (!confirmed) return;
+
+    try {
+      await API.delete("/saved-timetables", {
+        params: { academicYear: item.academicYear, department: item.department, year: item.year, semester: item.semester }
+      });
+      setMessage(`Deleted saved timetable for ${label}, Year ${item.year}, Semester ${item.semester}.`);
+      loadSaved();
+    } catch (err) {
+      setMessage(err.response?.data?.message || "Delete failed");
+    }
+  };
+
+  useEffect(() => {
+    loadSaved();
 
     if (user?.role === "admin") {
       API.get("/auth/credentials")
         .then((res) => setCredentials(res.data.credentials || []))
         .catch(() => {});
+      loadLoadSheets();
     }
-  }, [user, academicYear]);
+  }, [user, loadSaved, loadLoadSheets]);
 
   return (
     <div className="home-container">
@@ -82,10 +130,40 @@ function Home({ user, setPage, academicYear }) {
               <strong>{DEPARTMENT_LABELS[item.department] || item.department}</strong>
               <span>Year {item.year}, Semester {item.semester}</span>
               <span>{item.slotCount} saved slots</span>
+              {user?.role === "admin" && (
+                <button className="secondary-button" onClick={() => deleteSavedTimetable(item)}>
+                  Delete
+                </button>
+              )}
             </div>
           )) : <p className="status-message">No saved timetables for {academicYear} yet.</p>}
         </div>
       </div>
+
+      {user?.role === "admin" && (
+        <div className="page-section">
+          <div className="section-heading">
+            <p className="section-kicker">Load Sheets</p>
+            <h2>Uploaded Load Sheets · {academicYear}</h2>
+            <p className="section-copy">
+              Deleting a load sheet removes its subjects only; saved timetables are not affected.
+            </p>
+          </div>
+
+          <div className="summary-list">
+            {loadSheets.length ? loadSheets.map((sheet) => (
+              <div className="summary-row" key={`${sheet.department}-${sheet.year}-${sheet.semester}`}>
+                <strong>{DEPARTMENT_LABELS[sheet.department] || sheet.department}</strong>
+                <span>Year {sheet.year}, Semester {sheet.semester}</span>
+                <span>{sheet.subjectCount} subjects</span>
+                <button className="secondary-button" onClick={() => deleteLoadSheet(sheet)}>
+                  Delete
+                </button>
+              </div>
+            )) : <p className="status-message">No load sheets uploaded for {academicYear} yet.</p>}
+          </div>
+        </div>
+      )}
 
       {user?.role === "admin" && (
         <div className="page-section">

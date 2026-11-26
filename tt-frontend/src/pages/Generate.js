@@ -7,12 +7,14 @@ export default function Generate({ academicYear, department, year, semester, onG
   const [previewReady, setPreviewReady] = useState(false);
   const [previewCount, setPreviewCount] = useState(0);
   const [previewSlots, setPreviewSlots] = useState([]);
+  const [report, setReport] = useState(null);
 
   useEffect(() => {
     setMsg("");
     setPreviewReady(false);
     setPreviewCount(0);
     setPreviewSlots([]);
+    setReport(null);
   }, [academicYear, department, semester, year]);
 
   const getErrorMessage = (err, fallback) => {
@@ -37,11 +39,13 @@ export default function Generate({ academicYear, department, year, semester, onG
       setPreviewReady(true);
       setPreviewCount(count);
       setPreviewSlots(slots);
+      setReport(res.data.report || null);
       setMsg(`Preview ready with ${count} slots. Review it here, then save when you are happy with it.`);
     } catch (err) {
       setPreviewReady(false);
       setPreviewCount(0);
       setPreviewSlots([]);
+      setReport(null);
       setMsg(getErrorMessage(err, "Generation failed"));
     }
   };
@@ -93,6 +97,20 @@ export default function Generate({ academicYear, department, year, semester, onG
 
       {previewReady && <p className="section-copy">Preview slot count: {previewCount}</p>}
       {msg && <p className="status-message">{msg}</p>}
+      {previewReady && report && (
+        <div className="section-copy">
+          <p>
+            Weekly load: {report.scheduledHours} of {report.teachingPeriods} teaching periods (Mon–Sat) used,
+            {" "}{report.freePeriods} free. Load sheet total: {report.sheetHours} hours; labs run as {report.labMode},
+            each parallel block counted once.
+          </p>
+          {report.warnings?.length > 0 && (
+            <ul>
+              {report.warnings.map((warning) => <li key={warning}>{warning}</li>)}
+            </ul>
+          )}
+        </div>
+      )}
       {previewReady && <TimetableTable slots={previewSlots} department={department} year={year} semester={semester} />}
     </div>
   );

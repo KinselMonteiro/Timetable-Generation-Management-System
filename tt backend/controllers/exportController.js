@@ -1,6 +1,7 @@
 const db = require("../config/db");
 const ExcelJS = require("exceljs");
 const { normalizeAcademicYear } = require("../services/academicYear");
+const { parseBatches, describeBatch } = require("../services/slotBatches");
 
 const DAYS = ["MON", "TUE", "WED", "THU", "FRI", "SAT"];
 const REGULAR_TIMES = [
@@ -53,6 +54,11 @@ function cellText(slot) {
   if (slot.subject === "BREAK") return "BREAK";
   if (slot.subject === "LUNCH") return "LUNCH BREAK";
 
+  const batches = parseBatches(slot.batches);
+  if (batches) {
+    return [slot.subject, ...batches.map((batch) => describeBatch(batch, slot.subject))].join("\n");
+  }
+
   return slot.faculty ? `${slot.subject}\n${slot.faculty}` : slot.subject;
 }
 
@@ -73,11 +79,21 @@ function uniqueSubjectFacultyRows(rows) {
       return result;
     }
 
-    const key = `${subject}__${faculty}`;
-    if (seen.has(key)) return result;
+    const batches = parseBatches(row.batches);
+    const entries = batches
+      ? batches.map((batch) => ({
+        subject: `${batch.subject || subject} (Batch ${batch.batch})`,
+        faculty: batch.faculty || ""
+      }))
+      : [{ subject, faculty }];
 
-    seen.add(key);
-    result.push({ subject, faculty });
+    entries.forEach((entry) => {
+      const key = `${entry.subject}__${entry.faculty}`;
+      if (seen.has(key)) return;
+
+      seen.add(key);
+      result.push(entry);
+    });
     return result;
   }, []);
 }
@@ -127,7 +143,7 @@ exports.exportTimetableController = async (req, res) => {
     }
 
     const rows = await query(
-      `SELECT day, time, subject, faculty
+      `SELECT day, time, subject, faculty, batches
        FROM timetable_slots
        WHERE academic_year = ? AND department = ? AND year = ? AND semester = ?
        ORDER BY FIELD(day,'MON','TUE','WED','THU','FRI','SAT'), time`,
@@ -202,7 +218,7 @@ exports.exportTimetableController = async (req, res) => {
     DAYS.forEach((day, dayIndex) => {
       const rowNumber = 6 + dayIndex;
       const values = [
-        day === "SAT" ? "SAT (alternate)" : day,
+        day,
         ...times.map((time) => {
           const slot = rows.find((currentRow) => currentRow.day === day && currentRow.time === time);
           if (usesSingleLunchBreak && time === "12:00-13:00") return "LUNCH BREAK";

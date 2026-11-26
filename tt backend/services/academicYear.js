@@ -7,6 +7,17 @@ function getCurrentAcademicYear(date = new Date()) {
   return `${startYear}-${startYear + 1}`;
 }
 
+// Odd semesters run June to November, even semesters December to May.
+function getCurrentSemesterType(date = new Date()) {
+  const month = date.getMonth();
+  return month >= 5 && month <= 10 ? "odd" : "even";
+}
+
+function normalizeSemesterType(value) {
+  const type = String(value || "").trim().toLowerCase();
+  return type === "odd" || type === "even" ? type : getCurrentSemesterType();
+}
+
 function shiftAcademicYear(label, offset) {
   const startYear = Number(String(label).slice(0, 4)) + offset;
   return `${startYear}-${startYear + 1}`;
@@ -29,24 +40,35 @@ function query(sql, params = []) {
   });
 }
 
-// Adds the academic_year column to timetable_slots once; existing rows are tagged as the current year.
-async function ensureAcademicYearColumn() {
-  const columns = await query("SHOW COLUMNS FROM timetable_slots LIKE 'academic_year'");
+// Adds an academic_year column to a table once; existing rows are tagged as the current year.
+async function addAcademicYearColumn(table, indexName) {
+  const tables = await query("SHOW TABLES LIKE ?", [table]);
+  if (!tables.length) return;
+
+  const columns = await query(`SHOW COLUMNS FROM ${table} LIKE 'academic_year'`);
   if (columns.length) return;
 
   const currentYear = getCurrentAcademicYear();
   await query(
-    `ALTER TABLE timetable_slots ADD COLUMN academic_year VARCHAR(9) NOT NULL DEFAULT '${currentYear}' AFTER department`
+    `ALTER TABLE ${table} ADD COLUMN academic_year VARCHAR(9) NOT NULL DEFAULT '${currentYear}' AFTER department`
   );
-  await query("ALTER TABLE timetable_slots ALTER COLUMN academic_year DROP DEFAULT");
-  await query(
-    "CREATE INDEX idx_timetable_selection ON timetable_slots (academic_year, department, year, semester)"
-  );
-  console.log(`Added academic_year to timetable_slots (existing rows set to ${currentYear})`);
+  await query(`ALTER TABLE ${table} ALTER COLUMN academic_year DROP DEFAULT`);
+  await query(`CREATE INDEX ${indexName} ON ${table} (academic_year, department, year, semester)`);
+  console.log(`Added academic_year to ${table} (existing rows set to ${currentYear})`);
+}
+
+// Every academic year is a new semester, so timetables, load sheets and student lists are all kept per year.
+async function ensureAcademicYearColumn() {
+  await addAcademicYearColumn("timetable_slots", "idx_timetable_selection");
+  await addAcademicYearColumn("subjects", "idx_subjects_selection");
+  await addAcademicYearColumn("students", "idx_students_selection");
+  await addAcademicYearColumn("attendance_records", "idx_attendance_selection");
 }
 
 module.exports = {
   getCurrentAcademicYear,
+  getCurrentSemesterType,
+  normalizeSemesterType,
   shiftAcademicYear,
   normalizeAcademicYear,
   ensureAcademicYearColumn

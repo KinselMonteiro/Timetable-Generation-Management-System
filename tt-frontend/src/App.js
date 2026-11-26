@@ -107,6 +107,7 @@ function App() {
     if (role === "admin" && page === "upload") {
       return (
         <Upload
+          academicYear={academicYear}
           department={department}
           year={year}
           semester={semester}

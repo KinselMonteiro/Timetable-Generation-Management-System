@@ -75,12 +75,28 @@ function TimetableTable({
         <tbody>
           {DAYS.map((day) => (
             <tr key={day}>
-              <td className="day-label">{day === "SAT" ? "SAT (alternate)" : day}</td>
+              <td className="day-label">{day}</td>
 
               {times.map((time) => {
                 const cell = getCell(day, time);
 
                 if (usesSingleLunchBreak && time === "12:00-13:00") {
+                  return (
+                    <td key={time} className="slot slot-lunch">
+                      <span>Lunch</span>
+                    </td>
+                  );
+                }
+
+                if (!usesSingleLunchBreak && time === "11:00-11:15") {
+                  return (
+                    <td key={time} className="slot slot-break">
+                      <span>Tea Break</span>
+                    </td>
+                  );
+                }
+
+                if (!usesSingleLunchBreak && time === "13:15-14:00") {
                   return (
                     <td key={time} className="slot slot-lunch">
                       <span>Lunch</span>
@@ -150,6 +166,17 @@ function TimetableTable({
                           </div>
                         )}
                       </>
+                    ) : cell.batches?.length ? (
+                      <div className="slot-faculty">
+                        {cell.batches.map((batch) => (
+                          <div key={batch.batch}>
+                            <strong>Batch {batch.batch}:</strong>{" "}
+                            {batch.subject && batch.subject !== cell.subject
+                              ? `${batch.subject} (${batch.faculty || "Faculty TBA"})`
+                              : batch.faculty || "Faculty TBA"}
+                          </div>
+                        ))}
+                      </div>
                     ) : (
                       <div className="slot-faculty">
                         {cell.faculty || "Faculty TBA"}

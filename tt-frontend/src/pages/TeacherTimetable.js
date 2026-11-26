@@ -130,6 +130,11 @@ function dayFromDate(value) {
 
 function TeacherTimetable({ user, academicYear, activeTab = "timetable" }) {
   const [slots, setSlots] = useState([]);
+  // Odd semesters run June to November, even semesters December to May.
+  const [semesterType, setSemesterType] = useState(() => {
+    const month = new Date().getMonth();
+    return month >= 5 && month <= 10 ? "odd" : "even";
+  });
   const [message, setMessage] = useState("");
   const [requestMessage, setRequestMessage] = useState("");
   const [availabilityMessage, setAvailabilityMessage] = useState("");
@@ -181,7 +186,7 @@ function TeacherTimetable({ user, academicYear, activeTab = "timetable" }) {
     }
 
     API.get("/teacher-timetable", {
-      params: { facultyName: user.facultyName, academicYear }
+      params: { facultyName: user.facultyName, academicYear, semesterType }
     })
       .then((res) => {
         const nextSlots = res.data.slots || [];
@@ -192,7 +197,7 @@ function TeacherTimetable({ user, academicYear, activeTab = "timetable" }) {
         setSlots([]);
         setMessage(err.response?.data?.message || "Could not load teacher timetable.");
       });
-  }, [user, academicYear]);
+  }, [user, academicYear, semesterType]);
 
   const showDesktopNotification = useCallback((request) => {
     if (typeof window === "undefined" || !("Notification" in window)) return;
@@ -371,6 +376,7 @@ function TeacherTimetable({ user, academicYear, activeTab = "timetable" }) {
     try {
       const res = await API.get("/attendance-summary", {
         params: {
+          academicYear,
           department: attendanceForm.department,
           year: Number(attendanceForm.year),
           semester: Number(attendanceForm.semester)
@@ -397,6 +403,7 @@ function TeacherTimetable({ user, academicYear, activeTab = "timetable" }) {
 
     const formData = new FormData();
     formData.append("file", attendanceFile);
+    formData.append("academicYear", academicYear);
     formData.append("department", attendanceForm.department);
     formData.append("year", attendanceForm.year);
     formData.append("semester", attendanceForm.semester);
@@ -425,6 +432,7 @@ function TeacherTimetable({ user, academicYear, activeTab = "timetable" }) {
     try {
       const res = await API.get("/students", {
         params: {
+          academicYear,
           department: attendanceForm.department,
           year: Number(attendanceForm.year),
           semester: Number(attendanceForm.semester)
@@ -433,6 +441,7 @@ function TeacherTimetable({ user, academicYear, activeTab = "timetable" }) {
       const students = res.data.students || [];
       const existing = await API.get("/attendance", {
         params: {
+          academicYear,
           department: attendanceForm.department,
           year: Number(attendanceForm.year),
           semester: Number(attendanceForm.semester),
@@ -474,6 +483,7 @@ function TeacherTimetable({ user, academicYear, activeTab = "timetable" }) {
 
     try {
       await API.post("/attendance", {
+        academicYear,
         department: attendanceForm.department,
         year: Number(attendanceForm.year),
         semester: Number(attendanceForm.semester),
@@ -506,6 +516,7 @@ function TeacherTimetable({ user, academicYear, activeTab = "timetable" }) {
     }
   }, [
     activeTab,
+    academicYear,
     attendanceForm.department,
     attendanceForm.year,
     attendanceForm.semester,
@@ -514,7 +525,11 @@ function TeacherTimetable({ user, academicYear, activeTab = "timetable" }) {
 
   const teacherFacultyName = user?.facultyName || user?.name || "Faculty";
 
-  const sortedSlots = [...slots].sort((left, right) => {
+  const semesterSlots = slots.filter((slot) => {
+    return (Number(slot.semester) % 2 === 1) === (semesterType === "odd");
+  });
+
+  const sortedSlots = semesterSlots.sort((left, right) => {
     return DAY_ORDER.indexOf(normalizeDay(left.day)) - DAY_ORDER.indexOf(normalizeDay(right.day))
       || mapTimeToGrid(left.time).localeCompare(mapTimeToGrid(right.time))
       || String(left.department).localeCompare(String(right.department));
@@ -585,7 +600,7 @@ function TeacherTimetable({ user, academicYear, activeTab = "timetable" }) {
     });
 
     DAY_ORDER.forEach((day) => {
-      const rowData = [day === "SAT" ? "SAT (alternate)" : day];
+      const rowData = [day];
 
       TIMETABLE_TIMES.forEach((time) => {
         const entries = timetableMatrix[day]?.[time] || [];
@@ -740,6 +755,11 @@ function TeacherTimetable({ user, academicYear, activeTab = "timetable" }) {
         </p>
       </div>
 
+      <select value={semesterType} onChange={(event) => setSemesterType(event.target.value)}>
+        <option value="odd">Odd Sem</option>
+        <option value="even">Even Sem</option>
+      </select>
+
       <button
         className="secondary-button"
         onClick={exportTeacherTimetable}
@@ -763,7 +783,7 @@ function TeacherTimetable({ user, academicYear, activeTab = "timetable" }) {
         <tbody>
           {DAY_ORDER.map((day) => (
             <tr key={day}>
-              <td className="faculty-grid-day">{day === "SAT" ? "SAT (alternate)" : day}</td>
+              <td className="faculty-grid-day">{day}</td>
 
               {TIMETABLE_TIMES.map((time) => {
                 const entries = timetableMatrix[day]?.[time] || [];

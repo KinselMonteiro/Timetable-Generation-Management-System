@@ -18,9 +18,12 @@ app.use("/api", exportRoutes);
 app.use("/api/calendar", calendarRoutes);
 
 const { ensureAcademicYearColumn } = require("./services/academicYear");
+const { ensureBatchesColumn } = require("./services/slotBatches");
 
 ensureAcademicYearColumn()
   .catch((err) => console.error("Academic year migration failed:", err.message))
+  .then(() => ensureBatchesColumn())
+  .catch((err) => console.error("Batches migration failed:", err.message))
   .finally(() => {
     app.listen(PORT, () => {
       console.log(`SERVER RUNNING ON ${PORT}`);

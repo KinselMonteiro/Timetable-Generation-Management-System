@@ -25,6 +25,15 @@ const LAB_START_TIMES_BY_DURATION = {
   3: new Set(["13:00-14:00", "14:00-15:00"])
 };
 
+// GATE, Entrepreneurship and similar low-hour courses are preferred on Saturdays.
+const LIGHT_SUBJECT_PATTERN = /\b(gate|entrepreneur\w*|aptitude|soft skills?|seminar|value education|environmental|constitution|ethics|yoga|sports|mentoring|communication skills?)\b/i;
+const LIGHT_SUBJECT_MAX_HOURS = 2;
+
+function isLightSubject(subject) {
+  return LIGHT_SUBJECT_PATTERN.test(String(subject.name || ""))
+    || (Number(subject.hoursPerWeek) || 0) <= LIGHT_SUBJECT_MAX_HOURS;
+}
+
 let searchDeadline = 0;
 
 function setSearchDeadline(timeoutMs) {
@@ -123,7 +132,11 @@ function normalizeSubjects(subjects) {
         isProject: type === "PROJECT",
         isMajorMinor: Boolean(subject.is_major_minor) || type === "MAJOR_MINOR" || usesClosingPlacement,
         closesDay: Boolean(subject.closes_day) || usesClosingPlacement,
-        saturdayOnly: Boolean(subject.saturdayOnly)
+        saturdayOnly: Boolean(subject.saturdayOnly),
+        isLight: type !== "LAB" && isLightSubject(subject),
+        batches: subject.batches || null,
+        segmentBatches: subject.segmentBatches || null,
+        labBlockHours: Number(subject.labBlockHours) || null
       };
     })
     .filter((subject) => subject.hoursPerWeek > 0);
@@ -138,8 +151,43 @@ function buildClassSlotsByDay(slots) {
   }, {});
 }
 
+// Converts "HH:MM-HH:MM" into [startMinute, endMinute].
+function parseTimeRange(time) {
+  const match = String(time || "").match(/(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})/);
+  if (!match) return null;
+  return [Number(match[1]) * 60 + Number(match[2]), Number(match[3]) * 60 + Number(match[4])];
+}
+
+// First-year periods (e.g. 11:00-12:00) are offset from other years (11:15-12:15),
+// so clashes are checked by overlapping time rather than identical period labels.
+function timeRangesOverlap(left, right) {
+  if (left === right) return true;
+  const leftRange = parseTimeRange(left);
+  const rightRange = parseTimeRange(right);
+  if (!leftRange || !rightRange) return false;
+  return leftRange[0] < rightRange[1] && rightRange[0] < leftRange[1];
+}
+
+const BOOKING_TICK_MINUTES = 15;
+
+// One booking key per 15-minute tick, so overlapping periods share at least one key.
+function getBookingKeys(faculty, day, time) {
+  const range = parseTimeRange(time);
+  const name = normalizeFacultyName(faculty);
+  if (!range) return [`${name}__${day}__${time}`];
+
+  const keys = [];
+  for (let minute = range[0]; minute < range[1]; minute += BOOKING_TICK_MINUTES) {
+    keys.push(`${name}__${day}__${Math.floor(minute / BOOKING_TICK_MINUTES)}`);
+  }
+  return keys;
+}
+
 function createState(options = {}) {
-  const facultyBookings = new Set(options.lockedFacultyBookings || []);
+  const facultyBookings = new Set((options.lockedFacultyBookings || []).flatMap((booking) => {
+    const [faculty, day, time] = String(booking).split("__");
+    return getBookingKeys(faculty, day, time);
+  }));
 
   return {
     options,
@@ -166,7 +214,18 @@ function createState(options = {}) {
   };
 }
 
+const MORNING_LAB_START_TIMES_BY_DURATION = {
+  2: ["09:00-10:00", "10:00-11:00"],
+  3: ["09:00-10:00"]
+};
+
 function getLabStartOptions(duration, state) {
+  // Fallback for heavy rotating-lab loads that cannot fit into the afternoons alone.
+  if (state.options.allowMorningLabs) {
+    const afternoon = getLabStartOptions(duration, { options: { ...state.options, allowMorningLabs: false } });
+    return new Set([...(MORNING_LAB_START_TIMES_BY_DURATION[duration] || []), ...(afternoon || [])]);
+  }
+
   if (state.options.labsInLaterHalfOnly) {
     if (duration === 2) {
       return state.options.singleBreakSchedule
@@ -252,8 +311,22 @@ function canUseFaculty(task, affectedSlots, state) {
 
   return affectedSlots.every((slot) => {
     return facultyNames.every((faculty) => {
-      return !state.facultyBookings.has(`${normalizeFacultyName(faculty)}__${slot.day}__${slot.time}`);
+      return getBookingKeys(faculty, slot.day, slot.time).every((key) => !state.facultyBookings.has(key));
     });
+  });
+}
+
+// The individual labs a lab task covers, e.g. every batch's lab in a parallel block.
+function getLabNames(task) {
+  return (task.batches || []).map((batch) => batch.subject).filter(Boolean).concat(task.subjectName);
+}
+
+function hasSameLabOnDay(task, day, state) {
+  const names = new Set(getLabNames(task));
+  return [...state.assignments.entries()].some(([key, assignment]) => {
+    return key.startsWith(`${day}__`)
+      && normalizeType(assignment.type, assignment.subject) === "LAB"
+      && getLabNames({ batches: assignment.batches, subjectName: assignment.subject }).some((name) => names.has(name));
   });
 }
 
@@ -277,6 +350,8 @@ function canPlaceLab(task, startSlot, state, classSlotsByDay) {
   if (state.options.singleLabSessionPerWeek && task.enforceSingleWeekly && state.weeklyLabSubjects.has(trackingKey)) return null;
   if (getSubjectCountForDay(state, trackingKey, startSlot.day) > 0) return null;
   if (dayState.labCount >= (state.options.maxLabsPerDay || 1)) return null;
+  // Spread each lab's sessions across different days.
+  if (!task.isRotation && hasSameLabOnDay(task, startSlot.day, state)) return null;
   const affectedSlots = daySlots.slice(startIndex, startIndex + duration);
 
   if (affectedSlots.length !== duration) return null;
@@ -395,12 +470,13 @@ function placeTask(task, affectedSlots, state) {
     state.assignments.set(`${slot.day}__${slot.time}`, {
       subject: task.subjectName,
       faculty: task.faculty,
-      type: task.type
+      type: task.type,
+      batches: task.batches
     });
     dayState.usedClassIndices.add(slot.classIndex);
 
     for (const faculty of splitFacultyNames(task.faculty)) {
-      state.facultyBookings.add(`${normalizeFacultyName(faculty)}__${slot.day}__${slot.time}`);
+      getBookingKeys(faculty, slot.day, slot.time).forEach((key) => state.facultyBookings.add(key));
     }
   }
 
@@ -449,7 +525,7 @@ function unplaceTask(task, affectedSlots, state) {
     dayState.usedClassIndices.delete(slot.classIndex);
 
     for (const faculty of splitFacultyNames(task.faculty)) {
-      state.facultyBookings.delete(`${normalizeFacultyName(faculty)}__${slot.day}__${slot.time}`);
+      getBookingKeys(faculty, slot.day, slot.time).forEach((key) => state.facultyBookings.delete(key));
     }
   }
 
@@ -588,8 +664,11 @@ function getSingleScore(task, slot, state, classSlotsByDay) {
   score -= dayState.teachingCount * 0.5;
   score += task.closesDay ? slot.classIndex * 10 : 0;
   score -= slot.classIndex === 0 ? firstSlotCount * 14 : 0;
-  // Prefer weekdays and the Saturday morning when a Saturday is needed.
-  if (slot.day === "SAT") score -= 40 + slot.classIndex * 15;
+  // Saturday is a full working day, but it carries the lighter subjects and stays short.
+  if (slot.day === "SAT") {
+    score += task.isLight ? 25 : -30;
+    score -= slot.classIndex * 4;
+  }
 
   if (isFourthYear && !task.isMajorMinor && !task.closesDay) {
     score += (6 - slot.classIndex) * 7;
@@ -853,7 +932,8 @@ function mergeAssignmentsIntoSlots(slots, state) {
       ...slot,
       type: assignment.type,
       subject: assignment.subject,
-      faculty: assignment.faculty
+      faculty: assignment.faculty,
+      batches: assignment.batches || null
     };
   });
 }
@@ -903,6 +983,7 @@ function buildTasks(subjects) {
           subjectKey: subject.key,
           subjectName: subject.name,
           faculty: subject.faculty,
+          batches: subject.batches,
           type: subject.type,
           isLab: false,
           isProject: true,
@@ -915,7 +996,9 @@ function buildTasks(subjects) {
     }
 
     if (subject.isLab) {
-      const segments = splitLabHours(subject.hoursPerWeek);
+      const segments = subject.segmentBatches && subject.labBlockHours
+        ? subject.segmentBatches.map(() => subject.labBlockHours)
+        : splitLabHours(subject.hoursPerWeek);
       if (!segments) {
         return null;
       }
@@ -926,6 +1009,9 @@ function buildTasks(subjects) {
           repeatGroupKey: subject.key,
           subjectName: subject.name,
           faculty: subject.faculty,
+          // Rotating lab groups give each block its own batch-to-lab mapping.
+          batches: subject.segmentBatches?.[segmentIndex] || subject.batches,
+          isRotation: Boolean(subject.segmentBatches),
           type: subject.type,
           isLab: true,
           labSlots: segment,
@@ -942,12 +1028,14 @@ function buildTasks(subjects) {
         subjectKey: subject.key,
         subjectName: subject.name,
         faculty: subject.faculty,
+        batches: subject.batches,
         type: subject.type,
         isLab: false,
         isProject: false,
         isMajorMinor: subject.isMajorMinor,
         closesDay: subject.closesDay,
-        saturdayOnly: subject.saturdayOnly
+        saturdayOnly: subject.saturdayOnly,
+        isLight: subject.isLight
       });
     }
   }
@@ -988,7 +1076,13 @@ module.exports = {
   generateEmptySlots,
   generateFirstYearSlots,
   generateTimetable,
+  normalizeType,
   normalizeFacultyName,
   facultyNamesMatch,
-  splitLabHours
+  splitLabHours,
+  timeRangesOverlap,
+  getBookingKeys,
+  splitFacultyNames,
+  PERIODS,
+  FIRST_YEAR_PERIODS
 };
