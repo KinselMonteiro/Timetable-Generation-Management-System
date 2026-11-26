@@ -536,9 +536,15 @@ async function buildTimetableForSelection(academicYear, department, year, semest
     const subjects = prepareSubjectsForTimetable(uploadedSubjects, department, semester, { ...options, warnings: prepareWarnings });
     return subjects && { subjects, warnings: prepareWarnings };
   };
-  // Detect per sheet: when the listed hours overload the week, lab hours divisible by three are
-  // totals across batches and rotate; every other lab runs in one parallel block per session.
-  const rotatesLabs = sumHours(uploadedSubjects) > classCapacity;
+  // Lab hours divisible by three are totals across batches and rotate when the listed hours
+  // overload the week, and always for first-year classes, whose three batches share every lab
+  // block; every other lab runs in one parallel block per session.
+  const rotatesLabs = sumHours(uploadedSubjects) > classCapacity || Number(year) === 1;
+  if (Number(year) === 1) {
+    uploadedSubjects
+      .filter((subject) => isLabLikeType(subject.type) && Number(subject.hoursPerWeek) % 3 !== 0)
+      .forEach((subject) => warnings.push(`${subject.name} has ${subject.hoursPerWeek} lab hours, which do not split across three batches, so it was not rotated with the other labs. List lab hours as the total for all three batches (e.g. 6 h for 2 h per batch).`));
+  }
   const subjectVariants = [];
   for (let variant = 0; rotatesLabs; variant += 1) {
     const rotated = prepare({ rotateLabs: true, rotationVariant: variant });
