@@ -12,7 +12,7 @@ function Login({ onLogin }) {
 
     try {
       const res = await API.post("/auth/login", { email, password });
-      onLogin(res.data.user);
+      onLogin({ ...res.data.user, token: res.data.token });
     } catch (err) {
       setMessage(err.response?.data?.message || "Login failed");
     }

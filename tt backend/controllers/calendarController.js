@@ -10,7 +10,7 @@ function query(sql, params = []) {
 }
 
 function isAdmin(req) {
-  return String(req.headers["x-user-role"] || "").toLowerCase() === "admin";
+  return req.user?.role === "admin";
 }
 
 exports.getCalendarEvents = async (req, res) => {

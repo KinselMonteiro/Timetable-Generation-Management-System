@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import axios from "axios";
+import API from "../services/api";
 
 function Calendar() {
   const user = JSON.parse(localStorage.getItem("tt-user") || "{}");
@@ -29,8 +29,8 @@ function Calendar() {
 
   const loadEvents = async () => {
     try {
-      const res = await axios.get(
-        "http://localhost:5003/api/calendar",
+      const res = await API.get(
+        "/calendar",
         {
           params: {
             department: user.department || "ALL"
@@ -71,8 +71,8 @@ function Calendar() {
     try {
       console.log("User Object:", user);
       console.log("Role Being Sent:", user.role);
-      await axios.post(
-        "http://localhost:5003/api/calendar",
+      await API.post(
+        "/calendar",
         {
           ...form,
           created_by: user.name || "Admin"
@@ -105,8 +105,8 @@ function Calendar() {
     if (!window.confirm("Delete this event?")) return;
 
     try {
-      await axios.delete(
-        `http://localhost:5003/api/calendar/${id}`,
+      await API.delete(
+        `/calendar/${id}`,
         {
           headers: {
             "x-user-role": user.role

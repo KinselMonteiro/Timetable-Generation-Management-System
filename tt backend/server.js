@@ -4,16 +4,20 @@ const cors = require("cors");
 const app = express();
 const PORT = process.env.PORT || 5003;
 
-app.use(cors());
+// The export filename is read by the frontend when it downloads the file.
+app.use(cors({ exposedHeaders: ["Content-Disposition"] }));
 app.use(express.json());
 
 const academicRoutes = require("./routes/academicRoutes");
 const authRoutes = require("./routes/authRoutes");
 const exportRoutes = require("./routes/exportRoutes");
 const calendarRoutes = require("./routes/calendarRoutes");
+const { requireAuth } = require("./middlewares/auth");
 
-app.use("/api", academicRoutes);
+// Login is the only route open without a token.
 app.use("/api/auth", authRoutes);
+app.use("/api", requireAuth);
+app.use("/api", academicRoutes);
 app.use("/api", exportRoutes);
 app.use("/api/calendar", calendarRoutes);
 

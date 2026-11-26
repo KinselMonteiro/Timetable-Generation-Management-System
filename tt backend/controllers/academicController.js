@@ -1,10 +1,13 @@
 ﻿const db = require("../config/db");
 const XLSX = require("xlsx");
-const { generateEmptySlots, generateFirstYearSlots, generateTimetable, normalizeFacultyName, facultyNamesMatch, splitLabHours, timeRangesOverlap } = require("../services/slotEngine");
+const { generateEmptySlots, generateFirstYearSlots, generateTimetable, normalizeFacultyName, facultyNamesMatch, splitLabHours, timeRangesOverlap, normalizeType, PERIODS, FIRST_YEAR_PERIODS } = require("../services/slotEngine");
 const { getCurrentAcademicYear, shiftAcademicYear, normalizeAcademicYear, normalizeSemesterType } = require("../services/academicYear");
 const { prepareSubjectsForTimetable } = require("../services/parallelSubjects");
 const { parseBatches, serializeBatches } = require("../services/slotBatches");
 const { validateTimetable, findFacultyBottlenecks } = require("../services/timetableValidation");
+const { withTransaction } = require("../services/transaction");
+
+const DAYS = ["MON", "TUE", "WED", "THU", "FRI", "SAT"];
 
 function query(sql, params = []) {
   return new Promise((resolve, reject) => {
@@ -249,28 +252,24 @@ async function findSwapFacultyConflicts(academicYear, department, year, semester
     const facultyNames = splitFacultyNames(placement.faculty);
     if (!facultyNames.length) continue;
 
-    const placeholders = facultyNames.map(() => "faculty LIKE ?").join(" OR ");
     const sql = `
       SELECT department, year, semester, subject, faculty, day, time
       FROM timetable_slots
       WHERE academic_year = ?
         AND ${scope.where}
         AND day = ?
-        AND (${placeholders})
+        AND faculty IS NOT NULL
+        AND faculty <> ''
         AND NOT (department = ? AND year = ? AND semester = ?)
     `;
-    const params = [
-      academicYear,
-      ...scope.params,
-      placement.day,
-      ...facultyNames.map((faculty) => `%${faculty}%`),
-      department,
-      year,
-      semester
-    ];
+    const params = [academicYear, ...scope.params, placement.day, department, year, semester];
     const rows = await query(sql, params);
 
-    conflicts.push(...rows.filter((row) => timeRangesOverlap(row.time, placement.time)));
+    // Compare whole names, so "Ram" never matches "Ramesh".
+    conflicts.push(...rows.filter((row) => {
+      return timeRangesOverlap(row.time, placement.time)
+        && splitFacultyNames(row.faculty).some((name) => facultyNames.some((faculty) => facultyNamesMatch(name, faculty)));
+    }));
   }
 
   return conflicts;
@@ -353,7 +352,7 @@ function normalizeUploadRows(rows, defaults = {}) {
   });
 }
 
-const uploadSubjectsController = (req, res) => {
+const uploadSubjectsController = async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ message: "No file uploaded" });
@@ -399,24 +398,16 @@ const uploadSubjectsController = (req, res) => {
 
     const deleteSql = "DELETE FROM subjects WHERE academic_year = ? AND department = ? AND year = ? AND semester = ?";
 
-    db.query(deleteSql, [academicYear, department, year, semester], (deleteError) => {
-      if (deleteError) {
-        console.error("DELETE ERROR:", deleteError);
-        return res.status(500).json({ message: "Failed to replace old subjects" });
-      }
+    // The old load sheet is only removed if the new one is stored.
+    const result = await withTransaction(async (run) => {
+      await run(deleteSql, [academicYear, department, year, semester]);
+      return run(sql, [valuesWithDepartment]);
+    });
 
-      db.query(sql, [valuesWithDepartment], (insertError, result) => {
-        if (insertError) {
-          console.error("INSERT ERROR:", insertError);
-          return res.status(500).json({ message: "Insert failed" });
-        }
-
-        res.json({
-          success: true,
-          uploaded: result.affectedRows,
-          academicYear
-        });
-      });
+    res.json({
+      success: true,
+      uploaded: result.affectedRows,
+      academicYear
     });
   } catch (err) {
     console.error("UPLOAD ERROR:", err);
@@ -703,14 +694,16 @@ const saveTimetableController = async (req, res) => {
       return res.status(400).json({ message: "No timetable slots to save" });
     }
 
-    await query(
-      "DELETE FROM timetable_slots WHERE academic_year = ? AND department = ? AND year = ? AND semester = ?",
-      [academicYear, department, year, semester]
-    );
-    const result = await query(
-      `INSERT INTO timetable_slots (academic_year, department, year, semester, day, time, subject, faculty, batches) VALUES ?`,
-      [rowsToInsert]
-    );
+    const result = await withTransaction(async (run) => {
+      await run(
+        "DELETE FROM timetable_slots WHERE academic_year = ? AND department = ? AND year = ? AND semester = ?",
+        [academicYear, department, year, semester]
+      );
+      return run(
+        `INSERT INTO timetable_slots (academic_year, department, year, semester, day, time, subject, faculty, batches) VALUES ?`,
+        [rowsToInsert]
+      );
+    });
 
     res.json({ success: true, inserted: result.affectedRows, academicYear });
   } catch (err) {
@@ -860,6 +853,18 @@ const getTeacherTimetableController = async (req, res) => {
   }
 };
 
+// A lab cell stands for its whole continuous block, so a swap always moves labs as complete blocks.
+function findSwapBlock(rowAt, day, index, periodCount) {
+  const row = rowAt(day, index);
+  if (!row || normalizeType(null, row.subject) !== "LAB") return { start: index, length: 1 };
+
+  let start = index;
+  let end = index;
+  while (start > 0 && rowAt(day, start - 1)?.subject === row.subject) start -= 1;
+  while (end < periodCount - 1 && rowAt(day, end + 1)?.subject === row.subject) end += 1;
+  return { start, length: end - start + 1 };
+}
+
 const swapSlotsController = async (req, res) => {
   try {
     const department = normalizeDepartment(req.body.department);
@@ -877,60 +882,88 @@ const swapSlotsController = async (req, res) => {
       return res.status(400).json({ message: "Choose two different slots to swap" });
     }
 
+    // A class can move into an empty cell, but only into a teaching period of this class's grid.
+    const singleLunchBreak = year === 1 && !department.startsWith("ME_");
+    const classPeriods = (singleLunchBreak ? FIRST_YEAR_PERIODS : PERIODS).filter((period) => period.type === "CLASS");
+    const periodIndex = (slot) => (DAYS.includes(slot.day) ? classPeriods.findIndex((period) => period.time === slot.time) : -1);
+    const firstIndex = periodIndex(first);
+    const secondIndex = periodIndex(second);
+    if (firstIndex < 0 || secondIndex < 0) {
+      return res.status(400).json({ message: "Classes can only be moved into teaching periods, not breaks" });
+    }
+
     const rows = await query(
       `SELECT id, day, time, subject, faculty
        FROM timetable_slots
-       WHERE academic_year = ?
-         AND department = ?
-         AND year = ?
-         AND semester = ?
-         AND ((day = ? AND time = ?) OR (day = ? AND time = ?))`,
-      [academicYear, department, year, semester, first.day, first.time, second.day, second.time]
+       WHERE academic_year = ? AND department = ? AND year = ? AND semester = ?`,
+      [academicYear, department, year, semester]
+    );
+    const rowAt = (day, index) => rows.find((row) => row.day === day && row.time === classPeriods[index]?.time);
+
+    if (!rowAt(first.day, firstIndex) && !rowAt(second.day, secondIndex)) {
+      return res.status(400).json({ message: "Select at least one slot that has a class" });
+    }
+
+    const firstBlock = findSwapBlock(rowAt, first.day, firstIndex, classPeriods.length);
+    const secondBlock = findSwapBlock(rowAt, second.day, secondIndex, classPeriods.length);
+    const length = Math.max(firstBlock.length, secondBlock.length);
+
+    if (firstBlock.start + length > classPeriods.length || secondBlock.start + length > classPeriods.length) {
+      return res.status(400).json({ message: `This ${length}-hour lab block does not fit there. Pick a slot with ${length} periods left in the day.` });
+    }
+    if (first.day === second.day && firstBlock.start < secondBlock.start + length && secondBlock.start < firstBlock.start + length) {
+      return res.status(400).json({ message: "The selected slot is inside the lab block being moved. Pick a slot outside it." });
+    }
+
+    const moves = [];
+    for (let offset = 0; offset < length; offset += 1) {
+      const firstRow = rowAt(first.day, firstBlock.start + offset);
+      const secondRow = rowAt(second.day, secondBlock.start + offset);
+      if (firstRow) moves.push({ row: firstRow, day: second.day, time: classPeriods[secondBlock.start + offset].time });
+      if (secondRow) moves.push({ row: secondRow, day: first.day, time: classPeriods[firstBlock.start + offset].time });
+    }
+
+    // Block the swap if it creates a problem the timetable did not already have, e.g. a split lab or a Saturday lab.
+    const movesById = new Map(moves.map((move) => [move.row.id, move]));
+    const rearranged = rows.map((row) => (movesById.has(row.id) ? { ...row, day: movesById.get(row.id).day, time: movesById.get(row.id).time } : row));
+    const existingErrors = new Set(validateTimetable(rows, { singleLunchBreak }).errors);
+    const newErrors = validateTimetable(rearranged, { singleLunchBreak }).errors.filter((error) => !existingErrors.has(error));
+    if (newErrors.length) {
+      return res.status(400).json({ message: `Swap blocked: ${newErrors.join(" ")}` });
+    }
+
+    const conflicts = await findSwapFacultyConflicts(
+      academicYear,
+      department,
+      year,
+      semester,
+      moves.map((move) => ({ ...move.row, day: move.day, time: move.time }))
     );
 
-    if (rows.length !== 2) {
-      return res.status(400).json({ message: "Both selected cells must contain saved timetable slots" });
-    }
-
-    const firstRow = rows.find((row) => row.day === first.day && row.time === first.time);
-    const secondRow = rows.find((row) => row.day === second.day && row.time === second.time);
-
-    if (!firstRow || !secondRow) {
-      return res.status(400).json({ message: "Could not match the selected slots" });
-    }
-
-    const conflicts = await findSwapFacultyConflicts(academicYear, department, year, semester, [
-      { ...firstRow, day: second.day, time: second.time },
-      { ...secondRow, day: first.day, time: first.time }
-    ]);
-
     if (conflicts.length) {
+      const details = conflicts
+        .map((row) => `${row.faculty} teaches ${row.subject} (${row.department}, Year ${row.year}, Sem ${row.semester}) on ${row.day} ${row.time}`)
+        .filter((detail, index, list) => list.indexOf(detail) === index);
       return res.status(409).json({
-        message: "Swap blocked because it creates a faculty clash",
+        message: `Swap blocked because it creates a faculty clash: ${details.join("; ")}`,
         conflicts
       });
     }
 
-    await query(
-      `UPDATE timetable_slots
-       SET day = ?, time = ?
-       WHERE id = ?`,
-      ["__TEMP__", "__TEMP__", firstRow.id]
-    );
-    await query(
-      `UPDATE timetable_slots
-       SET day = ?, time = ?
-       WHERE id = ?`,
-      [first.day, first.time, secondRow.id]
-    );
-    await query(
-      `UPDATE timetable_slots
-       SET day = ?, time = ?
-       WHERE id = ?`,
-      [second.day, second.time, firstRow.id]
-    );
+    // Park the moved rows first so no two rows share a cell mid-swap, all in one transaction.
+    await withTransaction(async (run) => {
+      for (const move of moves) {
+        await run("UPDATE timetable_slots SET day = ?, time = ? WHERE id = ?", ["__TEMP__", `__TEMP__${move.row.id}`, move.row.id]);
+      }
+      for (const move of moves) {
+        await run("UPDATE timetable_slots SET day = ?, time = ? WHERE id = ?", [move.day, move.time, move.row.id]);
+      }
+    });
 
-    res.json({ success: true, message: "Slots swapped" });
+    res.json({
+      success: true,
+      message: length > 1 ? `Moved the ${length}-hour lab block.` : moves.length === 1 ? "Class moved." : "Slots swapped."
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: "Swap failed" });
@@ -1227,25 +1260,27 @@ const uploadStudentsController = async (req, res) => {
       return res.status(400).json({ message: "No student rows found. Use columns like Roll Number and Student Name." });
     }
 
-    await query(
-      "DELETE FROM students WHERE academic_year = ? AND department = ? AND year <=> ? AND semester = ?",
-      [academicYear, department, year || null, semester]
-    );
-
-    for (const student of students) {
-      await query(
-        `INSERT INTO students (department, academic_year, year, semester, roll_number, student_name)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [
-          student.department,
-          academicYear,
-          student.year || year || null,
-          student.semester || semester,
-          student.rollNumber,
-          student.studentName
-        ]
+    await withTransaction(async (run) => {
+      await run(
+        "DELETE FROM students WHERE academic_year = ? AND department = ? AND year <=> ? AND semester = ?",
+        [academicYear, department, year || null, semester]
       );
-    }
+
+      for (const student of students) {
+        await run(
+          `INSERT INTO students (department, academic_year, year, semester, roll_number, student_name)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [
+            student.department,
+            academicYear,
+            student.year || year || null,
+            student.semester || semester,
+            student.rollNumber,
+            student.studentName
+          ]
+        );
+      }
+    });
 
     res.json({ success: true, count: students.length });
   } catch (err) {
@@ -1331,38 +1366,40 @@ const saveAttendanceController = async (req, res) => {
       return res.status(400).json({ message: "Attendance date, slot, subject, and student records are required" });
     }
 
-    await query(
-      `DELETE FROM attendance_records
-       WHERE academic_year = ? AND department = ? AND year <=> ? AND semester = ?
-         AND attendance_date = ? AND day = ? AND time = ? AND subject = ?`,
-      [academicYear, department, year, semester, attendanceDate, day, time, subject]
-    );
-
-    for (const record of records) {
-      const studentName = String(record.studentName || "").trim();
-      if (!studentName) continue;
-
-      await query(
-        `INSERT INTO attendance_records
-         (department, academic_year, year, semester, attendance_date, day, time, subject, faculty, roll_number, student_name, status, marked_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          department,
-          academicYear,
-          year,
-          semester,
-          attendanceDate,
-          day,
-          time,
-          subject,
-          faculty,
-          String(record.rollNumber || "").trim(),
-          studentName,
-          String(record.status || "PRESENT").toUpperCase() === "ABSENT" ? "ABSENT" : "PRESENT",
-          markedBy
-        ]
+    await withTransaction(async (run) => {
+      await run(
+        `DELETE FROM attendance_records
+         WHERE academic_year = ? AND department = ? AND year <=> ? AND semester = ?
+           AND attendance_date = ? AND day = ? AND time = ? AND subject = ?`,
+        [academicYear, department, year, semester, attendanceDate, day, time, subject]
       );
-    }
+
+      for (const record of records) {
+        const studentName = String(record.studentName || "").trim();
+        if (!studentName) continue;
+
+        await run(
+          `INSERT INTO attendance_records
+           (department, academic_year, year, semester, attendance_date, day, time, subject, faculty, roll_number, student_name, status, marked_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            department,
+            academicYear,
+            year,
+            semester,
+            attendanceDate,
+            day,
+            time,
+            subject,
+            faculty,
+            String(record.rollNumber || "").trim(),
+            studentName,
+            String(record.status || "PRESENT").toUpperCase() === "ABSENT" ? "ABSENT" : "PRESENT",
+            markedBy
+          ]
+        );
+      }
+    });
 
     res.json({ success: true, count: records.length });
   } catch (err) {

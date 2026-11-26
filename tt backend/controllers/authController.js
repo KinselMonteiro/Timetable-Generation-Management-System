@@ -1,5 +1,6 @@
 const bcrypt = require("bcryptjs");
 const db = require("../config/db");
+const { signToken } = require("../middlewares/auth");
 const {
   facultyDirectoryUsers,
   facultyDirectoryByName,
@@ -247,16 +248,19 @@ const loginController = async (req, res) => {
       return res.status(401).json({ message: "Invalid credentials" });
     }
 
+    const sessionUser = {
+      id: user.user_id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      department: user.department || "UNASSIGNED",
+      facultyName: user.faculty_name || null
+    };
+
     res.json({
       success: true,
-      user: {
-        id: user.user_id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        department: user.department || "UNASSIGNED",
-        facultyName: user.faculty_name || null
-      }
+      token: signToken(sessionUser),
+      user: sessionUser
     });
   } catch (err) {
     console.error(err);

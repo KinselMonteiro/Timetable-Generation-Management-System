@@ -106,7 +106,13 @@ function TimetableTable({
 
                 if (!cell || !cell.subject) {
                   return (
-                    <td key={time} className="slot slot-empty"></td>
+                    <td
+                      key={time}
+                      className={`slot slot-empty ${
+                        isSelected(day, time) ? "slot-selected" : ""
+                      } ${swapMode ? "slot-clickable" : ""}`}
+                      onClick={() => swapMode && onCellSelect?.({ day, time, subject: null, faculty: null })}
+                    ></td>
                   );
                 }
 

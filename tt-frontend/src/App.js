@@ -15,8 +15,13 @@ import "./styles/layout.css";
 
 function App() {
   const [user, setUser] = useState(() => {
-    const storedUser = localStorage.getItem("tt-user");
-    return storedUser ? JSON.parse(storedUser) : null;
+    // Logins saved before tokens were added must log in again.
+    try {
+      const storedUser = JSON.parse(localStorage.getItem("tt-user") || "null");
+      return storedUser?.token ? storedUser : null;
+    } catch (err) {
+      return null;
+    }
   });
 
   const [page, setPage] = useState("home");

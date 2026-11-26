@@ -21,15 +21,24 @@ export default function ViewTimetable({
     onRefresh?.();
   };
 
-  const exportTimetable = () => {
-    const params = new URLSearchParams({
-      academicYear,
-      department,
-      year: Number(year),
-      semester: Number(semester)
-    });
-
-    window.open(`${API.defaults.baseURL}/export-timetable?${params.toString()}`, "_blank");
+  // Downloaded through the API so the login token is sent with the request.
+  const exportTimetable = async () => {
+    try {
+      const res = await API.get("/export-timetable", {
+        params: { academicYear, department, year: Number(year), semester: Number(semester) },
+        responseType: "blob"
+      });
+      const filename = String(res.headers["content-disposition"] || "").match(/filename="([^"]+)"/)?.[1]
+        || `${department}_${academicYear}_Y${year}_S${semester}_Timetable.xlsx`;
+      const url = URL.createObjectURL(res.data);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setMessage("Export failed");
+    }
   };
 
   useEffect(() => {
@@ -65,12 +74,18 @@ export default function ViewTimetable({
     setSelectedSlots(nextSelection);
 
     if (nextSelection.length !== 2) {
-      setMessage("Select one more occupied slot to swap.");
+      setMessage("Select one more slot to swap with, or an empty slot to move the class into.");
+      return;
+    }
+
+    if (!nextSelection[0].subject && !nextSelection[1].subject) {
+      setMessage("Both selected slots are empty. Select at least one slot that has a class.");
+      setSelectedSlots([]);
       return;
     }
 
     try {
-      await API.post("/swap-slots", {
+      const res = await API.post("/swap-slots", {
         academicYear,
         department,
         year: Number(year),
@@ -79,7 +94,7 @@ export default function ViewTimetable({
         second: { day: nextSelection[1].day, time: nextSelection[1].time }
       });
 
-      setMessage("Slots swapped successfully.");
+      setMessage(res.data.message || "Slots swapped successfully.");
       setSelectedSlots([]);
       refreshTimetable();
     } catch (err) {
@@ -103,7 +118,7 @@ export default function ViewTimetable({
               onClick={() => {
                 setSwapMode((value) => !value);
                 setSelectedSlots([]);
-                setMessage(!swapMode ? "Swap mode on. Select two occupied slots." : "");
+                setMessage(!swapMode ? "Swap mode on. Select two slots; one of them can be empty." : "");
               }}
             >
               Swap Slots
